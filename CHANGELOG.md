@@ -1,11 +1,10 @@
 # ParadoxLabs_AuthnetcimHyvaCheckout Changelog
 
-## 3.3.0 - Sep 25, 2026: Apple Pay and Google Pay
-
-**Now requires ParadoxLabs_Authnetcim 6.2.**
+## 3.3.0 - Dec 3, 2026: Apple Pay and Google Pay
 
 - Added Apple Pay and Google Pay (`authnetcim_wallet`) on Hyva Checkout. The method shows only when a wallet is
   usable in the customer's browser, and the order is placed from the wallet payment sheet after checkout validation.
+  (Requires ParadoxLabs_Authnetcim 6.2+)
 
 ## 3.2.1 - Nov 25, 2026
 
