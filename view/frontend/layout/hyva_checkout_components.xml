@@ -31,6 +31,13 @@
                     </argument>
                 </arguments>
             </block>
+
+            <block name="checkout.payment.method.authnetcim_wallet" as="authnetcim_wallet" template="ParadoxLabs_AuthnetcimHyvaCheckout::checkout/wallet/form.phtml" ifconfig="payment/authnetcim_wallet/active">
+                <arguments>
+                    <argument name="magewire" xsi:type="object">\ParadoxLabs\AuthnetcimHyvaCheckout\Magewire\Payment\AuthnetcimWallet</argument>
+                    <argument name="method_code" xsi:type="string">authnetcim_wallet</argument>
+                </arguments>
+            </block>
         </referenceBlock>
     </body>
 </page>

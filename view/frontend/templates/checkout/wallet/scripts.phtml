@@ -1,0 +1,612 @@
+<?php declare(strict_types=1);
+
+/**
+ * Copyright © 2023-present ParadoxLabs, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Need help? Try our knowledgebase and support system:
+ *
+ * @link https://support.paradoxlabs.com
+ */
+
+use Hyva\Theme\Model\ViewModelRegistry;
+use Magento\Framework\Escaper;
+use Magento\Framework\View\Element\Template;
+use Magento\Framework\View\Helper\SecureHtmlRenderer;
+use ParadoxLabs\AuthnetcimHyvaCheckout\ViewModel\WalletConfig;
+
+/** @var Template $block */
+/** @var Escaper $escaper */
+/** @var ViewModelRegistry $viewModels */
+/** @var Hyva\Theme\ViewModel\HyvaCsp $hyvaCsp */
+
+$walletConfig = $viewModels->require(WalletConfig::class);
+
+// Nothing at all (no client script, no SDK loads) unless a wallet is enabled and fully configured.
+if (!$walletConfig->isEnabled()) {
+    return;
+}
+
+$code = $escaper->escapeJs($walletConfig->getMethodCode());
+$configJson = json_encode(
+    $walletConfig->getConfig(),
+    JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES
+) ?: '{}';
+
+$tFailed      = $escaper->escapeJs(
+    __('Your wallet payment could not be completed. Please try again or choose another payment method.')
+);
+$tNoAmount    = $escaper->escapeJs(__('Unable to determine the order total. Please reload and try again.'));
+$tUseButton   = $escaper->escapeJs(__('Please complete your payment with the Apple Pay or Google Pay button.'));
+$tTotalChanged = $escaper->escapeJs(__('Your order total changed. Please review your order and pay again.'));
+?>
+<script src="<?= $escaper->escapeUrl($block->getViewFileUrl(WalletConfig::CLIENT_SCRIPT)) ?>"></script>
+<?php
+$inlineScript = <<<JS
+    (() => {
+        'use strict';
+
+        const config = {$configJson};
+        const listeners = window['{$code}Listeners'] = window['{$code}Listeners'] || {};
+        let clientsPromise = null;
+        // Checkout preflights in flight. Page-level, not Alpine state: a preflight can outlive the sheet that started
+        // it (dismissed mid-check) and overlap the next one, and the Alpine instance can be replaced meanwhile.
+        let preflights = 0;
+
+        /**
+         * Detect the wallets usable in this browser, once per page (also preloads the wallet SDKs). The payment
+         * method option stays hidden (unless already selected) until a usable wallet is found.
+         */
+        function getClients() {
+            if (clientsPromise === null) {
+                if (typeof window.AuthnetcimWalletClient === 'undefined') {
+                    clientsPromise = Promise.resolve([]);
+                } else {
+                    clientsPromise = window.AuthnetcimWalletClient.getAvailableClients(
+                        config,
+                        {
+                            formKey: typeof hyva !== 'undefined' && hyva.getFormKey ? hyva.getFormKey() : ''
+                        }
+                    ).catch(() => []);
+                }
+
+                clientsPromise.then(clients => {
+                    document.documentElement.classList.toggle('{$code}-available', clients.length > 0);
+                });
+            }
+
+            return clientsPromise;
+        }
+
+        getClients();
+
+        /**
+         * Get the selected payment method: the Hyva method list component state, else the checked radio.
+         */
+        function getSelectedMethod() {
+            try {
+                const method = Magewire.find('checkout.payment.methods').get('method');
+
+                if (method) {
+                    return method;
+                }
+            } catch (error) {
+                // Method list not on this step (or Magewire not ready); fall back to the DOM.
+            }
+
+            const input = document.querySelector('input[name="payment-method-option"]:checked');
+
+            return input ? input.value : null;
+        }
+
+        /**
+         * Hide Hyva's Place Order button while the wallet method is selected (the wallet button replaces it).
+         *
+         * Done with a class on <html> plus a stylesheet rule, not an inline style on the button: the button lives in
+         * the Magewire main/navigation markup, and every re-render (e.g. the place-order round trip after a failed
+         * wallet payment) morphs it back to the server HTML and drops any inline style. <html> is never morphed.
+         */
+        function syncOrderButton(method) {
+            if (typeof method !== 'string') {
+                method = getSelectedMethod();
+            }
+
+            document.documentElement.classList.toggle('{$code}-selected', method === '{$code}');
+        }
+
+        /**
+         * Re-sync after every Magewire round trip (method list/main re-renders), once per page.
+         */
+        function hookMagewire() {
+            if (listeners.orderButtonHooked
+                || typeof window.Magewire === 'undefined'
+                || typeof window.Magewire.hook !== 'function') {
+                return;
+            }
+
+            listeners.orderButtonHooked = true;
+
+            // Magewire 3 (Hyva Checkout 3.x): 'commit'. Magewire 1 throws on that unknown hook name, so fall back to
+            // its 'message.processed'.
+            try {
+                window.Magewire.hook('commit', ({succeed}) => succeed(() => queueMicrotask(() => syncOrderButton())));
+            } catch (error) {
+                window.Magewire.hook('message.processed', () => syncOrderButton());
+            }
+        }
+
+        // Page-level (not per Alpine instance), so the button is restored even after the wallet form is removed.
+        window.addEventListener(
+            'checkout:payment:method-activate',
+            event => syncOrderButton(event && event.detail ? event.detail.method : undefined)
+        );
+        window.addEventListener('order:place:error', () => syncOrderButton());
+        window.addEventListener('order:place:{$code}:error', () => syncOrderButton());
+        // Magewire may load after this script. Magewire 3 announces itself with 'magewire:init' (on document, not
+        // bubbling); Magewire 1 has loaded by DOMContentLoaded. Its 'magewire:available' is avoided: Hyva Checkout 3.x
+        // reports listeners of it as Magewire 1 code.
+        document.addEventListener('magewire:init', hookMagewire, {once: true});
+        document.addEventListener('DOMContentLoaded', hookMagewire, {once: true});
+        hookMagewire();
+
+        window.addEventListener('checkout:init:validation', event => {
+            hyvaCheckout.evaluation.registerValidator(
+                'validate{$code}',
+                async (element, component) => {
+                    return new Promise((resolve, reject) => {
+                        window.dispatchEvent(
+                            new CustomEvent('checkout:validate:{$code}', {detail: {resolve, reject}})
+                        );
+                    });
+                }
+            );
+        });
+
+        function {$code}PaymentForm() {
+            // -------------------------------------------------------------------------------------------------
+            // Flow: wallet button click -> terms check -> client.pay() (synchronous, opens the sheet)
+            //   -> Apple Pay only: preflight() runs Hyva's checkout validation before the sheet can be authorized
+            //   -> sheet authorized -> placeWalletOrder(walletData) -> hyvaCheckout.order.place()
+            //   -> validator puts walletData into the place-order payment payload
+            //   -> order:place:success / order:place:{$code}:error settles the sheet (success/failure).
+            // A wallet token is single-use: it is dropped after every attempt and never resubmitted.
+            // -------------------------------------------------------------------------------------------------
+            return {
+                amount: this.\$wire.entangle('amount'),
+                status: 'loading',
+                processing: false,
+                showTermsNotice: false,
+                walletData: null,
+                pending: null,
+                pendingTimer: null,
+                componentInitialized: false,
+                initForm: function() {
+                    if (this.componentInitialized) {
+                        return;
+                    }
+
+                    // Store bound refs globally and remove-before-add: if Magewire replaces the root node, a fresh
+                    // Alpine instance initializes, and stale listeners would settle the wrong instance's state.
+                    window.removeEventListener('checkout:validate:{$code}', listeners.validate);
+                    listeners.validate = this.prepareSubmit.bind(this);
+                    window.addEventListener('checkout:validate:{$code}', listeners.validate);
+
+                    window.removeEventListener('order:place:{$code}:error', listeners.orderError);
+                    listeners.orderError = this.handleOrderError.bind(this);
+                    window.addEventListener('order:place:{$code}:error', listeners.orderError);
+
+                    window.removeEventListener('order:place:success', listeners.orderSuccess);
+                    listeners.orderSuccess = this.handleOrderSuccess.bind(this);
+                    window.addEventListener('order:place:success', listeners.orderSuccess);
+
+                    listeners.terms = this.evaluateTerms.bind(this);
+
+                    if (document.querySelectorAll('[wire\\\\:id=checkout\\\\.terms-conditions]').length) {
+                        this.evaluateTerms();
+
+                        if (!listeners.termsHooked) {
+                            listeners.termsHooked = true;
+
+                            const onComponentUpdated = component => {
+                                if (component.id === 'checkout.terms-conditions' && listeners.terms) {
+                                    listeners.terms();
+                                }
+                            };
+
+                            // Magewire 3: 'commit'; Magewire 1 throws on that name, so fall back to 'message.processed'.
+                            try {
+                                Magewire.hook('commit', ({component, succeed}) => {
+                                    succeed(() => queueMicrotask(() => onComponentUpdated(component)));
+                                });
+                            } catch (error) {
+                                Magewire.hook('message.processed', (message, component) => onComponentUpdated(component));
+                            }
+                        }
+                    }
+
+                    hookMagewire();
+                    syncOrderButton();
+
+                    getClients().then(this.renderButtons.bind(this));
+
+                    this.componentInitialized = true;
+                },
+                /**
+                 * Render a button for each usable wallet. Client objects are kept out of Alpine state on purpose:
+                 * reactive proxies break the wallet SDK objects.
+                 */
+                renderButtons: function(clients) {
+                    const container = this.\$refs.buttons;
+
+                    if (!container || container.isConnected === false) {
+                        return;
+                    }
+
+                    // Always redraw: buttons left from a previous Alpine instance are bound to that instance.
+                    container.replaceChildren();
+
+                    clients.forEach(client => {
+                        const wrapper = document.createElement('div');
+
+                        wrapper.className = 'authnetcim-wallet-button authnetcim-wallet-button-' + client.type;
+                        container.appendChild(wrapper);
+
+                        try {
+                            client.renderButton(wrapper, this.onWalletClick.bind(this, client));
+                        } catch (error) {
+                            console.error(error);
+                            wrapper.remove();
+                        }
+                    });
+
+                    this.status = container.childElementCount > 0 ? 'ready' : 'unavailable';
+                },
+                /**
+                 * Wallet button click. Everything up to client.pay() must stay synchronous: the wallet sheet needs
+                 * the click gesture. Checkout validation runs from the open sheet instead: in preflight() before
+                 * Apple Pay can be authorized, and again in hyvaCheckout.order.place() (the only check for Google Pay).
+                 */
+                onWalletClick: function(client, event) {
+                    if (event && typeof event.preventDefault === 'function') {
+                        event.preventDefault();
+                    }
+
+                    if (this.processing) {
+                        return;
+                    }
+
+                    this.evaluateTerms();
+
+                    if (this.showTermsNotice) {
+                        return;
+                    }
+
+                    const amount = parseFloat(this.amount);
+
+                    if (!(amount > 0)) {
+                        hyvaCheckout.message.alert('{$tNoAmount}');
+                        return;
+                    }
+
+                    this.processing = true;
+                    this.walletData = null;
+
+                    let payment;
+
+                    try {
+                        payment = client.pay(
+                            {amount: amount},
+                            this.placeWalletOrder.bind(this),
+                            {beforeAuthorize: () => this.preflight(amount)}
+                        );
+                    } catch (error) {
+                        payment = Promise.reject(error);
+                    }
+
+                    payment.then(this.afterPayment.bind(this), this.handleError.bind(this));
+                },
+                /**
+                 * Check the checkout before the wallet can be authorized, without placing the order: Hyva's pending
+                 * navigation tasks (e.g. address auto-save), then every validation registered for the current step
+                 * (address forms, shipping method, terms, other evaluation results), in the order
+                 * hyvaCheckout.navigation.stepTo() uses. Failures show Hyva's own messages and field errors, so this
+                 * rejects with a handled error; the wallet then closes its sheet and handleError() unlocks.
+                 * Then it checks the total is still the one the sheet shows (approvedAmount).
+                 */
+                preflight: async function(approvedAmount) {
+                    preflights++;
+
+                    try {
+                        await hyvaCheckout.navigation.executeTasks();
+                        await hyvaCheckout.isIdle();
+
+                        // Our own validator passes during a preflight; see prepareSubmit().
+                        if (await hyvaCheckout.validation.validate() === false) {
+                            throw this.handledError('');
+                        }
+
+                        if (await this.hasTotalChanged(approvedAmount)) {
+                            hyvaCheckout.message.alert('{$tTotalChanged}');
+                            throw this.handledError('');
+                        }
+                    } catch (error) {
+                        if (error && error.handled) {
+                            throw error;
+                        }
+
+                        // hyvaCheckout.order.place() would fail on this too; stop before the customer authorizes,
+                        // with a customer-facing message instead of the raw error.
+                        console.error(error);
+                        throw new Error('{$tFailed}');
+                    } finally {
+                        preflights--;
+                    }
+                },
+                /**
+                 * Re-read the cart total from the server and compare it with the total the sheet shows. The checks
+                 * above can save an address and change tax or shipping after the sheet opened; catching that here beats
+                 * the server refusing the order after the customer authorized. A failed re-read is not treated as a
+                 * change: the server still checks the approved amount at placement.
+                 */
+                hasTotalChanged: async function(approvedAmount) {
+                    try {
+                        await this.\$wire.refreshAmount();
+
+                        return Math.abs(parseFloat(this.\$wire.get('amount')) - approvedAmount) >= 0.005;
+                    } catch (error) {
+                        console.error(error);
+
+                        return false;
+                    }
+                },
+                /**
+                 * Place the order with the wallet token, from inside the wallet sheet. Resolves or rejects on the
+                 * place-order outcome, so the wallet can complete its sheet with the matching status.
+                 */
+                placeWalletOrder: function(walletData) {
+                    return new Promise((resolve, reject) => {
+                        this.settle(false, this.handledError(''));
+
+                        this.walletData = {
+                            wallet_type: String(walletData.wallet_type || ''),
+                            wallet_token: String(walletData.wallet_token || ''),
+                            card_display: String(walletData.card_display || ''),
+                            wallet_amount: String(walletData.wallet_amount || '')
+                        };
+                        this.pending = {resolve: resolve, reject: reject};
+
+                        hyvaCheckout.order.place()
+                            .then(result => {
+                                if (this.pending === null) {
+                                    return;
+                                }
+
+                                if (result === false) {
+                                    // Checkout validation (or the request) failed; Hyva already shows why.
+                                    this.settle(false, this.handledError(''));
+                                    return;
+                                }
+
+                                // The outcome event is dispatched while the place-order response is processed,
+                                // before place() settles. Allow a moment in case it is still queued; no outcome at
+                                // all is treated as a failure, since a placed order always reports success.
+                                this.pendingTimer = window.setTimeout(
+                                    () => this.settle(false, new Error('{$tFailed}')),
+                                    2000
+                                );
+                            })
+                            .catch(error => this.settle(false, error));
+                    });
+                },
+                /**
+                 * Hyva evaluation validator: hand the wallet data to place-order. Only valid while a wallet sheet
+                 * is placing the order; the Hyva place order button alone cannot pay with a wallet.
+                 */
+                prepareSubmit: function(event) {
+                    const detail = event && event.detail ? event.detail : {};
+
+                    // Preflight (the sheet is open, not yet authorized): nothing to submit yet, so pass without
+                    // storing anything. An order placement in progress always takes the regular path below.
+                    if (preflights > 0 && !this.pending) {
+                        if (detail.resolve) {
+                            detail.resolve(true);
+                        }
+
+                        return;
+                    }
+
+                    if (!this.walletData || !this.pending || !this.walletData.wallet_token) {
+                        if (detail.reject) {
+                            detail.reject('{$tUseButton}');
+                        }
+
+                        return;
+                    }
+
+                    // setValue is async and can reject (storage unavailable/full); never resolve the validator
+                    // until the payload is actually stored.
+                    hyvaCheckout.storage.setValue(
+                        'payment',
+                        {
+                            method: '{$code}',
+                            wallet_type: this.walletData.wallet_type,
+                            wallet_token: this.walletData.wallet_token,
+                            card_display: this.walletData.card_display,
+                            wallet_amount: this.walletData.wallet_amount
+                        }
+                    ).then(() => {
+                        if (detail.resolve) {
+                            detail.resolve(true);
+                        }
+                    }).catch(error => {
+                        console.error(error);
+
+                        if (detail.reject) {
+                            detail.reject(error);
+                        }
+                    });
+                },
+                handleOrderSuccess: function() {
+                    this.settle(true, null);
+                },
+                handleOrderError: function(event) {
+                    // The server message is already shown through the place-order evaluation result.
+                    this.settle(
+                        false,
+                        this.handledError(event && event.detail && event.detail.text ? event.detail.text : '')
+                    );
+
+                    // The total may have changed server-side (e.g. the approved-amount check failed); re-read it so a
+                    // retry shows, and the customer approves, the current total instead of failing the same way again.
+                    Promise.resolve()
+                        .then(() => this.\$wire.refreshAmount())
+                        .catch(error => console.error(error));
+                },
+                /**
+                 * Settle the pending place-order attempt once, and drop its (spent) wallet token.
+                 */
+                settle: function(success, error) {
+                    window.clearTimeout(this.pendingTimer);
+                    this.pendingTimer = null;
+
+                    const pending = this.pending;
+
+                    this.pending = null;
+                    this.walletData = null;
+                    this.scrubPayment();
+
+                    if (!pending) {
+                        return;
+                    }
+
+                    if (success) {
+                        pending.resolve(true);
+                    } else {
+                        pending.reject(error);
+                    }
+                },
+                afterPayment: function() {
+                    // Order placed; Hyva redirects to the success page. Keep the buttons locked until then.
+                },
+                handleError: function(error) {
+                    this.processing = false;
+                    this.walletData = null;
+                    this.scrubPayment();
+
+                    if (error && (error.canceled || error.handled || error.name === 'CanceledError')) {
+                        return;
+                    }
+
+                    console.error(error);
+
+                    hyvaCheckout.message.alert(
+                        error instanceof Error && error.message ? error.message : '{$tFailed}'
+                    );
+                },
+                handledError: function(message) {
+                    const error = new Error(message || '');
+
+                    error.handled = true;
+
+                    return error;
+                },
+                /**
+                 * Remove the wallet token from the persisted (sessionStorage) place-order payload.
+                 */
+                scrubPayment: function() {
+                    try {
+                        const payload = hyvaCheckout.storage.getValue('payment');
+
+                        if (payload && typeof payload === 'object' && payload.wallet_token) {
+                            hyvaCheckout.storage.setValue('payment', {method: '{$code}'}).catch(() => {});
+                        }
+                    } catch (error) {
+                        // Storage unavailable; nothing was persisted.
+                    }
+                },
+                evaluateTerms: function() {
+                    try {
+                        const terms = Magewire.find('checkout.terms-conditions').get('termAcceptance');
+
+                        for (let i in terms) {
+                            if (terms[i] === false) {
+                                this.showTermsNotice = true;
+                                return;
+                            }
+                        }
+                    } catch (e) {
+                        // No-op -- catch errors in case the component doesn't exist (yet)
+                    }
+
+                    this.showTermsNotice = false;
+                },
+                /* Getters for template bindings */
+                isLoading() {return this.status === 'loading'},
+                isUnavailable() {return this.status === 'unavailable'},
+                showButtons() {return this.status === 'ready' && !this.showTermsNotice},
+                getButtonsClass() {return this.processing ? 'disabled' : ''},
+            }
+        }
+
+        window.addEventListener(
+            'alpine:init',
+            () => Alpine.data('{$code}PaymentForm', {$code}PaymentForm),
+            {once: true}
+        );
+    })();
+JS;
+?>
+<script><?= /* @noEscape */ $inlineScript ?></script>
+<?php $hyvaCsp->registerInlineScript() ?>
+
+<?php $inlineStyle = <<<CSS
+    html:not(.{$code}-available) #payment-method-option-{$code}.inactive {
+        display: none;
+    }
+
+    html.{$code}-selected .btn-primary[x-bind~="buttonPlaceOrder"] {
+        display: none !important;
+    }
+
+    .authnetcim-wallet-buttons {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        max-width: 350px;
+        width: 100%;
+    }
+
+    .authnetcim-wallet-buttons.disabled {
+        opacity: .6;
+        pointer-events: none;
+    }
+
+    .authnetcim-wallet-button {
+        height: 44px;
+        width: 100%;
+    }
+
+    .authnetcim-wallet-button apple-pay-button {
+        --apple-pay-button-width: 100%;
+        --apple-pay-button-height: 44px;
+        --apple-pay-button-border-radius: 4px;
+        display: block;
+    }
+CSS;
+?>
+<?php if (isset($secureRenderer) && $secureRenderer instanceof SecureHtmlRenderer): ?>
+    <?= /* @noEscape */ $secureRenderer->renderTag('style', [], $inlineStyle, false) ?>
+<?php else: ?>
+    <style><?= /* @noEscape */ $inlineStyle ?></style>
+<?php endif; ?>
